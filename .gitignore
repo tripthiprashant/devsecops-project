@@ -19,7 +19,7 @@ terraform.rc
 !.env.example
 *.pem
 *.key
-secrets/
+/secrets/
 credentials
 .aws/
 

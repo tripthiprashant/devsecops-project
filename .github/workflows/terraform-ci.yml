@@ -35,52 +35,85 @@ jobs:
         working-directory: terraform
 
     steps:
+      # 1. Checkout repository
       - name: Checkout Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
 
+      # 2. Install Terraform
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: 1.17.1
 
+      # 3. Authenticate with AWS using GitHub OIDC
       - name: Configure AWS Credentials
-        uses: aws-actions/configure-aws-credentials@v6.3.2
+        uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ap-south-1
           allowed-account-ids: "122384809512"
 
+      # 4. Verify AWS identity
       - name: Verify AWS Identity
         run: aws sts get-caller-identity
 
+      # 5. Verify Terraform variable file exists
+      - name: Check Terraform Variables
+        run: |
+          if [ ! -f terraform.tfvars ]; then
+            echo "ERROR: terraform.tfvars is missing."
+            exit 1
+          fi
+
+      # 6. Check Terraform formatting
+      - name: Terraform Format Check
+        run: terraform fmt -check -recursive
+
+      # 7. Initialize Terraform
       - name: Terraform Init
         run: terraform init -input=false
 
+      # 8. Validate Terraform configuration
       - name: Terraform Validate
         run: terraform validate
 
+      # 9. Validate destroy confirmation
       - name: Validate Destroy Confirmation
         if: inputs.action == 'destroy'
         env:
           CONFIRM_DESTROY: ${{ inputs.confirm_destroy }}
         run: |
           if [ "$CONFIRM_DESTROY" != "DESTROY" ]; then
-            echo "Destroy not confirmed. Type DESTROY to continue."
+            echo "ERROR: Destroy not confirmed."
+            echo "Type DESTROY in the confirmation field."
             exit 1
           fi
 
+      # 10. Generate normal Terraform plan
       - name: Terraform Plan
-        if: inputs.action != 'destroy'
-        run: terraform plan -input=false -out=tfplan
+        if: inputs.action == 'plan' || inputs.action == 'apply'
+        run: |
+          terraform plan \
+            -var-file="terraform.tfvars" \
+            -input=false \
+            -out=tfplan
 
+      # 11. Generate destroy plan
       - name: Terraform Destroy Plan
         if: inputs.action == 'destroy'
-        run: terraform plan -destroy -input=false -out=tfplan
+        run: |
+          terraform plan \
+            -destroy \
+            -var-file="terraform.tfvars" \
+            -input=false \
+            -out=tfplan
 
+      # 12. Apply the previously generated plan
       - name: Terraform Apply
         if: inputs.action == 'apply'
         run: terraform apply -input=false tfplan
 
+      # 13. Execute the previously generated destroy plan
       - name: Terraform Destroy
         if: inputs.action == 'destroy'
         run: terraform apply -input=false tfplan

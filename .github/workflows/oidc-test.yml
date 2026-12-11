@@ -9,13 +9,19 @@ permissions:
 
 jobs:
   test:
+    name: Test AWS OIDC Authentication
     runs-on: ubuntu-latest
+
     steps:
+      - name: Checkout Code
+        uses: actions/checkout@v6
+
       - name: Configure AWS Credentials
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@v6.3.2
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ap-south-1
+          allowed-account-ids: "122384809512"
 
       - name: Verify AWS Identity
         run: aws sts get-caller-identity

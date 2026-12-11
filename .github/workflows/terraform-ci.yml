@@ -70,6 +70,7 @@ jobs:
       TF_VAR_health_check_timeout: "5"
       TF_VAR_healthy_threshold: "2"
       TF_VAR_unhealthy_threshold: "2"
+      TF_VAR_allowed_ssh_cidr: '["122.179.88.69/32"]'
 
     steps:
       - name: Checkout

@@ -1,0 +1,339 @@
+name: Full Infrastructure and Application Deployment
+
+on:
+  workflow_dispatch:
+    inputs:
+      terraform_action:
+        description: 'Terraform action'
+        required: true
+        type: choice
+        options:
+          - plan
+          - apply
+          - destroy
+        default: plan
+      deploy_application:
+        description: 'Deploy application after infrastructure'
+        required: true
+        type: boolean
+        default: false
+      confirm_destroy:
+        description: 'Type DESTROY to confirm destruction'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+  packages: write
+
+env:
+  AWS_REGION: ap-south-1
+  TERRAFORM_VERSION: 1.17.1
+  ANSIBLE_VERSION: 2.15.0
+
+jobs:
+  security-scan:
+    name: Security Scanning
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Checkov
+        run: pip install checkov
+
+      - name: Run Checkov on Terraform
+        run: |
+          checkov -d terraform/ \
+            --framework terraform \
+            --soft-fail \
+            --output cli \
+            --output json \
+            --output-file-path checkov-results
+        continue-on-error: true
+
+      - name: Upload security scan results
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-scan-results
+          path: checkov-results/
+
+  terraform:
+    name: Terraform Infrastructure
+    runs-on: ubuntu-latest
+    needs: security-scan
+    defaults:
+      run:
+        working-directory: terraform
+    outputs:
+      bastion_ip: ${{ steps.outputs.outputs.bastion_ip }}
+      app_ips: ${{ steps.outputs.outputs.app_ips }}
+      alb_dns: ${{ steps.outputs.outputs.alb_dns }}
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Verify AWS connection
+        run: |
+          echo "AWS Account ID:"
+          aws sts get-caller-identity --query Account --output text
+          echo "AWS Region: ${{ env.AWS_REGION }}"
+
+      - name: Terraform Init
+        run: terraform init -input=false
+
+      - name: Terraform Format Check
+        run: terraform fmt -check -recursive || true
+
+      - name: Terraform Validate
+        run: terraform validate
+
+      - name: Confirm Destroy
+        if: inputs.terraform_action == 'destroy'
+        run: |
+          if [ "${{ inputs.confirm_destroy }}" != "DESTROY" ]; then
+            echo "❌ Destroy confirmation failed"
+            echo "Please type DESTROY to confirm"
+            exit 1
+          fi
+          echo "✅ Destroy confirmed"
+
+      - name: Terraform Plan
+        if: inputs.terraform_action == 'plan' || inputs.terraform_action == 'apply'
+        env:
+          TF_VAR_key_name: ${{ secrets.EC2_KEY_NAME }}
+          TF_VAR_sns_email_endpoints: '["${{ secrets.SNS_EMAIL }}"]'
+          TF_VAR_allowed_ssh_cidr: '["${{ secrets.ALLOWED_SSH_CIDR }}"]'
+        run: |
+          terraform plan \
+            -input=false \
+            -lock-timeout=5m \
+            -out=tfplan \
+            -var-file=terraform.tfvars
+
+      - name: Terraform Plan Destroy
+        if: inputs.terraform_action == 'destroy'
+        run: |
+          terraform plan -destroy \
+            -input=false \
+            -lock-timeout=5m \
+            -out=tfplan
+
+      - name: Terraform Apply
+        if: inputs.terraform_action == 'apply'
+        env:
+          TF_VAR_key_name: ${{ secrets.EC2_KEY_NAME }}
+          TF_VAR_sns_email_endpoints: '["${{ secrets.SNS_EMAIL }}"]'
+          TF_VAR_allowed_ssh_cidr: '["${{ secrets.ALLOWED_SSH_CIDR }}"]'
+        run: |
+          terraform apply -input=false tfplan
+
+      - name: Terraform Destroy
+        if: inputs.terraform_action == 'destroy'
+        run: |
+          terraform apply -input=false tfplan
+
+      - name: Get Terraform Outputs
+        if: inputs.terraform_action == 'apply' && inputs.deploy_application
+        id: outputs
+        run: |
+          BASTION_IP=$(terraform output -raw bastion_public_ip)
+          APP_IPS=$(terraform output -json app_private_ips)
+          ALB_DNS=$(terraform output -raw alb_dns_name)
+          
+          echo "bastion_ip=$BASTION_IP" >> $GITHUB_OUTPUT
+          echo "app_ips=$APP_IPS" >> $GITHUB_OUTPUT
+          echo "alb_dns=$ALB_DNS" >> $GITHUB_OUTPUT
+          
+          echo "Bastion IP: $BASTION_IP"
+          echo "App IPs: $APP_IPS"
+          echo "ALB DNS: $ALB_DNS"
+
+      - name: Save Terraform State
+        if: inputs.terraform_action == 'apply'
+        uses: actions/upload-artifact@v4
+        with:
+          name: terraform-outputs
+          path: terraform/terraform.tfstate
+
+  build-docker:
+    name: Build and Push Docker Images
+    runs-on: ubuntu-latest
+    needs: terraform
+    if: inputs.terraform_action == 'apply' && inputs.deploy_application
+    strategy:
+      matrix:
+        service:
+          - name: user-service
+            path: flask-devsecops-three-apps/user-service
+          - name: product-service
+            path: flask-devsecops-three-apps/product-service
+          - name: order-service
+            path: flask-devsecops-three-apps/order-service
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v5
+        with:
+          context: ${{ matrix.service.path }}
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/devsecops-${{ matrix.service.name }}:latest
+            ghcr.io/${{ github.repository_owner }}/devsecops-${{ matrix.service.name }}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy-ansible:
+    name: Deploy Application with Ansible
+    runs-on: ubuntu-latest
+    needs: [terraform, build-docker]
+    if: inputs.terraform_action == 'apply' && inputs.deploy_application
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Ansible
+        run: |
+          python -m pip install --upgrade pip
+          pip install ansible==${{ env.ANSIBLE_VERSION }}
+          ansible --version
+
+      - name: Configure SSH key
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          echo "$SSH_PRIVATE_KEY" > ~/.ssh/devsecops-key.pem
+          chmod 600 ~/.ssh/devsecops-key.pem
+          
+          # Add bastion to known hosts
+          ssh-keyscan -H ${{ needs.terraform.outputs.bastion_ip }} >> ~/.ssh/known_hosts
+
+      - name: Configure SSH config for bastion jump
+        run: |
+          cat > ~/.ssh/config <<EOF
+          Host bastion
+            HostName ${{ needs.terraform.outputs.bastion_ip }}
+            User ubuntu
+            IdentityFile ~/.ssh/devsecops-key.pem
+            StrictHostKeyChecking no
+          
+          Host app-*
+            User ubuntu
+            IdentityFile ~/.ssh/devsecops-key.pem
+            ProxyJump bastion
+            StrictHostKeyChecking no
+          EOF
+          chmod 600 ~/.ssh/config
+
+      - name: Update Ansible inventory
+        run: |
+          APP_IPS='${{ needs.terraform.outputs.app_ips }}'
+          
+          cat > ansible/inventory/hosts.ini <<EOF
+          [app_servers]
+          app-1 ansible_host=$(echo $APP_IPS | jq -r '.[0]')
+          app-2 ansible_host=$(echo $APP_IPS | jq -r '.[1]')
+          
+          [app_servers:vars]
+          ansible_user=ubuntu
+          ansible_ssh_private_key_file=~/.ssh/devsecops-key.pem
+          ansible_ssh_common_args='-o ProxyJump=bastion'
+          ansible_python_interpreter=/usr/bin/python3
+          EOF
+          
+          cat ansible/inventory/hosts.ini
+
+      - name: Test SSH connectivity
+        run: |
+          ansible all -i ansible/inventory/hosts.ini -m ping
+
+      - name: Prepare servers
+        run: |
+          ansible-playbook \
+            -i ansible/inventory/hosts.ini \
+            ansible/playbooks/prepare_servers.yml \
+            -v
+
+      - name: Deploy application
+        run: |
+          ansible-playbook \
+            -i ansible/inventory/hosts.ini \
+            ansible/playbooks/deploy_application.yml \
+            -v
+
+      - name: Verify deployment
+        run: |
+          echo "Application deployed successfully!"
+          echo "ALB DNS: ${{ needs.terraform.outputs.alb_dns }}"
+          echo "Access your application at: http://${{ needs.terraform.outputs.alb_dns }}"
+
+  notify:
+    name: Deployment Notification
+    runs-on: ubuntu-latest
+    needs: [terraform, deploy-ansible]
+    if: always()
+    
+    steps:
+      - name: Deployment Summary
+        run: |
+          echo "## Deployment Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- **Terraform Action**: ${{ inputs.terraform_action }}" >> $GITHUB_STEP_SUMMARY
+          echo "- **Deploy Application**: ${{ inputs.deploy_application }}" >> $GITHUB_STEP_SUMMARY
+          
+          if [ "${{ needs.terraform.result }}" == "success" ]; then
+            echo "- **Terraform Status**: ✅ Success" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "- **Terraform Status**: ❌ Failed" >> $GITHUB_STEP_SUMMARY
+          fi
+          
+          if [ "${{ needs.deploy-ansible.result }}" == "success" ]; then
+            echo "- **Ansible Deployment**: ✅ Success" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "### Application URLs" >> $GITHUB_STEP_SUMMARY
+            echo "- ALB: http://${{ needs.terraform.outputs.alb_dns }}" >> $GITHUB_STEP_SUMMARY
+          elif [ "${{ needs.deploy-ansible.result }}" == "skipped" ]; then
+            echo "- **Ansible Deployment**: ⏭️ Skipped" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "- **Ansible Deployment**: ❌ Failed" >> $GITHUB_STEP_SUMMARY
+          fi

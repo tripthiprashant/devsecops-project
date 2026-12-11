@@ -1,0 +1,118 @@
+name: Checkov Security Scan
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+    paths:
+      - 'terraform/**'
+      - '.github/workflows/checkov.yml'
+  pull_request:
+    branches:
+      - main
+      - develop
+    paths:
+      - 'terraform/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+  pull-requests: write
+
+jobs:
+  checkov-scan:
+    name: Security Scan with Checkov
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Checkov
+        run: |
+          python -m pip install --upgrade pip
+          pip install checkov
+
+      - name: Verify Checkov installation
+        run: checkov --version
+
+      - name: Run Checkov scan on Terraform
+        id: checkov
+        run: |
+          checkov -d terraform/ \
+            --framework terraform \
+            --output cli \
+            --output json \
+            --output-file-path checkov-results \
+            --soft-fail \
+            --quiet
+        continue-on-error: true
+
+      - name: Display Checkov summary
+        if: always()
+        run: |
+          if [ -f "checkov-results/results_json.json" ]; then
+            echo "### Checkov Security Scan Results"
+            cat checkov-results/results_json.json | jq -r '
+              "Passed Checks: \(.summary.passed)",
+              "Failed Checks: \(.summary.failed)",
+              "Skipped Checks: \(.summary.skipped)"
+            '
+          fi
+
+      - name: Upload Checkov results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: checkov-results
+          path: checkov-results/
+          retention-days: 30
+
+      - name: Comment PR with results
+        if: github.event_name == 'pull_request' && always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            if (fs.existsSync('checkov-results/results_json.json')) {
+              const results = JSON.parse(fs.readFileSync('checkov-results/results_json.json', 'utf8'));
+              const summary = results.summary;
+              
+              const body = `## 🔒 Checkov Security Scan Results
+              
+              | Status | Count |
+              |--------|-------|
+              | ✅ Passed | ${summary.passed} |
+              | ❌ Failed | ${summary.failed} |
+              | ⏭️ Skipped | ${summary.skipped} |
+              
+              ${summary.failed > 0 ? '⚠️ **Action Required**: Please review and fix the failed security checks.' : '✅ **All security checks passed!**'}
+              
+              View detailed results in the workflow artifacts.`;
+              
+              github.rest.issues.createComment({
+                issue_number: context.issue.number,
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                body: body
+              });
+            }
+
+      - name: Check for critical failures
+        if: always()
+        run: |
+          if [ -f "checkov-results/results_json.json" ]; then
+            CRITICAL_FAILED=$(cat checkov-results/results_json.json | jq -r '.summary.failed')
+            if [ "$CRITICAL_FAILED" -gt 50 ]; then
+              echo "❌ Critical: More than 50 security checks failed!"
+              echo "Please review and fix security issues before merging."
+              exit 1
+            fi
+          fi

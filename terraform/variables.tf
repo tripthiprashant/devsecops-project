@@ -148,7 +148,7 @@ variable "app_instance_count" {
 variable "allowed_ssh_cidr" {
   description = "CIDR blocks allowed to SSH to bastion host"
   type        = list(string)
-  default     = []
+  default     = ["122.179.88.69/32"]
 }
 
 variable "allowed_https_cidr" {

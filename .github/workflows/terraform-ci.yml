@@ -8,17 +8,22 @@ on:
         required: true
         type: choice
         options:
+          - plan
           - apply
           - destroy
 
       confirm_destroy:
-        description: "Type DESTROY to confirm destruction"
+        description: "Type DESTROY to confirm infrastructure destruction"
         required: false
         type: string
 
 permissions:
   contents: read
   id-token: write
+
+concurrency:
+  group: terraform-ap-south-1
+  cancel-in-progress: false
 
 jobs:
   terraform:
@@ -31,7 +36,7 @@ jobs:
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
@@ -39,23 +44,46 @@ jobs:
           terraform_version: 1.17.1
 
       - name: Configure AWS Credentials
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@v6.3.2
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ap-south-1
+          allowed-account-ids: "122384809512"
+
+      - name: Verify AWS Identity
+        run: aws sts get-caller-identity
+
+      - name: Terraform Format Check
+        run: terraform fmt -check -recursive
 
       - name: Terraform Init
         run: terraform init -input=false
 
+      - name: Terraform Validate
+        run: terraform validate
+
+      - name: Validate Destroy Confirmation
+        if: inputs.action == 'destroy'
+        env:
+          CONFIRM_DESTROY: ${{ inputs.confirm_destroy }}
+        run: |
+          if [ "$CONFIRM_DESTROY" != "DESTROY" ]; then
+            echo "Destroy not confirmed. Type DESTROY to continue."
+            exit 1
+          fi
+
+      - name: Terraform Plan
+        if: inputs.action != 'destroy'
+        run: terraform plan -input=false -out=tfplan
+
+      - name: Terraform Destroy Plan
+        if: inputs.action == 'destroy'
+        run: terraform plan -destroy -input=false -out=tfplan
+
       - name: Terraform Apply
         if: inputs.action == 'apply'
-        run: terraform apply -auto-approve -input=false
+        run: terraform apply -input=false tfplan
 
       - name: Terraform Destroy
         if: inputs.action == 'destroy'
-        run: |
-          if [ "${{ inputs.confirm_destroy }}" != "DESTROY" ]; then
-            echo "Destruction not confirmed. Type DESTROY to continue."
-            exit 1
-          fi
-          terraform destroy -auto-approve -input=false
+        run: terraform apply -input=false tfplan

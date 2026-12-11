@@ -1,0 +1,58 @@
+# Terraform Files to Exclude from Git
+
+# Local .terraform directories
+**/.terraform/*
+
+# .tfstate files (contain sensitive data)
+*.tfstate
+*.tfstate.*
+
+# Crash log files
+crash.log
+crash.*.log
+
+# Exclude all .tfvars files (may contain sensitive data)
+*.tfvars
+*.tfvars.json
+
+# Override files as they are usually used to override resources locally
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# Include example tfvars
+!terraform.tfvars.example
+
+# Ignore CLI configuration files
+.terraformrc
+terraform.rc
+
+# Ignore lock files (optional - some teams prefer to commit this)
+# .terraform.lock.hcl
+
+# Ignore plan files
+*.tfplan
+tfplan
+
+# Ignore any generated files
+generated/
+
+# SSH keys
+*.pem
+*.ppk
+
+# IDE files
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Backup files
+*.backup
+*.bak

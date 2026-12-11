@@ -1,0 +1,18 @@
+---
+- name: Gather information from application servers
+  hosts: app_servers
+  become: true
+  gather_facts: true
+
+  tasks:
+    - name: Display server hostname
+      ansible.builtin.debug:
+        msg: "Connected to {{ ansible_facts['hostname'] }}"
+
+    - name: Display operating system
+      ansible.builtin.debug:
+        msg: "{{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }}"
+
+    - name: Display available memory
+      ansible.builtin.debug:
+        msg: "Total memory: {{ ansible_facts['memtotal_mb'] }} MB"

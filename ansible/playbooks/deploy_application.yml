@@ -1,0 +1,71 @@
+---
+- name: Deploy Flask microservices on EC2 servers
+  hosts: app_servers
+  become: true
+  gather_facts: true
+
+  vars:
+    app_source: "{{ playbook_dir }}/../../flask-devsecops-three-apps/"
+    app_destination: /opt/flask-devsecops-three-apps
+
+  tasks:
+
+    - name: Create application deployment directory
+      ansible.builtin.file:
+        path: "{{ app_destination }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Copy Flask application files to EC2
+      ansible.builtin.copy:
+        src: "{{ app_source }}"
+        dest: "{{ app_destination }}/"
+        owner: root
+        group: root
+        mode: preserve
+
+    - name: Build and start Flask microservices
+      ansible.builtin.command:
+        cmd: docker compose up -d --build
+        chdir: "{{ app_destination }}"
+      register: deployment_result
+
+    - name: Display deployment output
+      ansible.builtin.debug:
+        var: deployment_result.stdout_lines
+
+    - name: Wait for User Service health endpoint
+      ansible.builtin.uri:
+        url: http://127.0.0.1:5001/health
+        method: GET
+        status_code: 200
+      register: user_health
+      retries: 12
+      delay: 5
+      until: user_health.status == 200
+
+    - name: Wait for Product Service health endpoint
+      ansible.builtin.uri:
+        url: http://127.0.0.1:5002/health
+        method: GET
+        status_code: 200
+      register: product_health
+      retries: 12
+      delay: 5
+      until: product_health.status == 200
+
+    - name: Wait for Order Service health endpoint
+      ansible.builtin.uri:
+        url: http://127.0.0.1:5003/health
+        method: GET
+        status_code: 200
+      register: order_health
+      retries: 12
+      delay: 5
+      until: order_health.status == 200
+
+    - name: Display deployment success
+      ansible.builtin.debug:
+        msg: "All three Flask microservices are healthy on {{ inventory_hostname }}"

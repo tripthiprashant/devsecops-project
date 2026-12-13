@@ -10,27 +10,77 @@ on:
         options:
           - plan
           - apply
-          - destroy
         default: plan
       deploy_application:
         description: 'Deploy application after infrastructure'
         required: true
         type: boolean
         default: false
-      confirm_destroy:
-        description: 'Type DESTROY to confirm destruction'
-        required: false
-        type: string
 
 permissions:
   contents: read
   id-token: write
   packages: write
 
+concurrency:
+  group: terraform-ap-south-1
+  cancel-in-progress: false
+
 env:
   AWS_REGION: ap-south-1
   TERRAFORM_VERSION: 1.17.1
   ANSIBLE_VERSION: 2.15.0
+  TF_VAR_aws_region: ap-south-1
+  TF_VAR_environment: dev
+  TF_VAR_project_name: devsecops-demo
+  TF_VAR_owner: "DevOps Team"
+  TF_VAR_cost_center: Engineering
+
+  TF_VAR_vpc_cidr: "10.0.0.0/16"
+  TF_VAR_public_subnet_cidrs: '["10.0.1.0/24","10.0.2.0/24"]'
+  TF_VAR_private_subnet_cidrs: '["10.0.11.0/24","10.0.12.0/24"]'
+  TF_VAR_availability_zones: '["ap-south-1a","ap-south-1b"]'
+
+  TF_VAR_enable_nat_gateway: "true"
+  TF_VAR_single_nat_gateway: "true"
+
+  TF_VAR_instance_type: t3.micro
+  TF_VAR_bastion_instance_type: t3.micro
+  TF_VAR_key_name: devsecops-key
+
+  TF_VAR_enable_bastion: "true"
+  TF_VAR_enable_ssm: "true"
+  TF_VAR_enable_imdsv2: "true"
+  TF_VAR_enable_ebs_encryption: "true"
+
+  TF_VAR_app_instance_count: "2"
+
+  TF_VAR_allowed_ssh_cidr: '["122.179.88.69/32"]'
+  TF_VAR_allowed_https_cidr: '["0.0.0.0/0"]'
+
+  TF_VAR_enable_guardduty: "true"
+  TF_VAR_enable_cloudtrail: "true"
+
+  TF_VAR_sns_email_endpoints: "[]"
+
+  TF_VAR_cloudwatch_retention_days: "30"
+  TF_VAR_enable_detailed_monitoring: "true"
+
+  TF_VAR_backup_retention_days: "30"
+  TF_VAR_backup_schedule: "cron(0 2 * * ? *)"
+  TF_VAR_enable_backup_vault_lock: "false"
+  TF_VAR_enable_s3_versioning: "true"
+
+  TF_VAR_enable_github_oidc: "false"
+  TF_VAR_github_org: tripthiprashant
+  TF_VAR_github_repo: devsecops-project
+
+  TF_VAR_app_port: "80"
+  TF_VAR_health_check_path: "/"
+  TF_VAR_health_check_interval: "30"
+  TF_VAR_health_check_timeout: "5"
+  TF_VAR_healthy_threshold: "2"
+  TF_VAR_unhealthy_threshold: "2"
 
 jobs:
   security-scan:
@@ -51,19 +101,20 @@ jobs:
 
       - name: Run Checkov on Terraform
         run: |
+          mkdir -p checkov-results
           checkov -d terraform/ \
             --framework terraform \
-            --soft-fail \
             --output cli \
             --output json \
-            --output-file-path checkov-results
-        continue-on-error: true
+            --output-file-path console,checkov-results/results.json
 
       - name: Upload security scan results
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: security-scan-results
           path: checkov-results/
+          if-no-files-found: warn
 
   terraform:
     name: Terraform Infrastructure
@@ -88,10 +139,11 @@ jobs:
           terraform_wrapper: false
 
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@v6.3.2
         with:
-          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
+          allowed-account-ids: "122384809512"
 
       - name: Verify AWS connection
         run: |
@@ -103,55 +155,33 @@ jobs:
         run: terraform init -input=false
 
       - name: Terraform Format Check
-        run: terraform fmt -check -recursive || true
+        run: terraform fmt -check -recursive
 
       - name: Terraform Validate
         run: terraform validate
 
-      - name: Confirm Destroy
-        if: inputs.terraform_action == 'destroy'
-        run: |
-          if [ "${{ inputs.confirm_destroy }}" != "DESTROY" ]; then
-            echo "❌ Destroy confirmation failed"
-            echo "Please type DESTROY to confirm"
-            exit 1
-          fi
-          echo "✅ Destroy confirmed"
 
       - name: Terraform Plan
         if: inputs.terraform_action == 'plan' || inputs.terraform_action == 'apply'
-        env:
-          TF_VAR_key_name: ${{ secrets.EC2_KEY_NAME }}
-          TF_VAR_sns_email_endpoints: '["${{ secrets.SNS_EMAIL }}"]'
-          TF_VAR_allowed_ssh_cidr: '["${{ secrets.ALLOWED_SSH_CIDR }}"]'
-        run: |
-          terraform plan \
-            -input=false \
-            -lock-timeout=5m \
-            -out=tfplan \
-            -var-file=terraform.tfvars
+        run: terraform plan -input=false -lock-timeout=5m -out=tfplan
 
-      - name: Terraform Plan Destroy
-        if: inputs.terraform_action == 'destroy'
+
+      - name: Block plans that delete or replace existing resources
+        if: inputs.terraform_action == 'apply'
         run: |
-          terraform plan -destroy \
-            -input=false \
-            -lock-timeout=5m \
-            -out=tfplan
+          terraform show -json tfplan > tfplan.json
+          DELETIONS=$(jq '[.resource_changes[]? | select(.change.actions | index("delete"))] | length' tfplan.json)
+          if [ "$DELETIONS" -gt 0 ]; then
+            echo "Refusing to apply: the plan deletes or replaces $DELETIONS existing resource(s)."
+            jq -r '.resource_changes[]? | select(.change.actions | index("delete")) | "- \(.address): \(.change.actions | join(","))"' tfplan.json
+            exit 1
+          fi
+          echo "Safety check passed: the plan contains no resource deletions or replacements."
 
       - name: Terraform Apply
         if: inputs.terraform_action == 'apply'
-        env:
-          TF_VAR_key_name: ${{ secrets.EC2_KEY_NAME }}
-          TF_VAR_sns_email_endpoints: '["${{ secrets.SNS_EMAIL }}"]'
-          TF_VAR_allowed_ssh_cidr: '["${{ secrets.ALLOWED_SSH_CIDR }}"]'
-        run: |
-          terraform apply -input=false tfplan
+        run: terraform apply -input=false tfplan
 
-      - name: Terraform Destroy
-        if: inputs.terraform_action == 'destroy'
-        run: |
-          terraform apply -input=false tfplan
 
       - name: Get Terraform Outputs
         if: inputs.terraform_action == 'apply' && inputs.deploy_application
@@ -169,12 +199,6 @@ jobs:
           echo "App IPs: $APP_IPS"
           echo "ALB DNS: $ALB_DNS"
 
-      - name: Save Terraform State
-        if: inputs.terraform_action == 'apply'
-        uses: actions/upload-artifact@v4
-        with:
-          name: terraform-outputs
-          path: terraform/terraform.tfstate
 
   build-docker:
     name: Build and Push Docker Images

@@ -2,18 +2,15 @@ name: Checkov Security Scan
 
 on:
   push:
-    branches:
-      - main
-      - develop
+    branches: [main, develop]
     paths:
       - 'terraform/**'
       - '.github/workflows/checkov.yml'
   pull_request:
-    branches:
-      - main
-      - develop
+    branches: [main, develop]
     paths:
       - 'terraform/**'
+      - '.github/workflows/checkov.yml'
   workflow_dispatch:
 
 permissions:
@@ -25,7 +22,6 @@ jobs:
   checkov-scan:
     name: Security Scan with Checkov
     runs-on: ubuntu-latest
-    
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -39,32 +35,36 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install checkov
+          checkov --version
 
-      - name: Verify Checkov installation
-        run: checkov --version
-
-      - name: Run Checkov scan on Terraform
+      - name: Run Checkov scan
         id: checkov
+        continue-on-error: true
         run: |
+          mkdir -p checkov-results
           checkov -d terraform/ \
             --framework terraform \
             --output cli \
             --output json \
-            --output-file-path checkov-results \
-            --soft-fail \
+            --output-file-path console,checkov-results/results.json \
             --quiet
-        continue-on-error: true
 
       - name: Display Checkov summary
         if: always()
         run: |
-          if [ -f "checkov-results/results_json.json" ]; then
-            echo "### Checkov Security Scan Results"
-            cat checkov-results/results_json.json | jq -r '
-              "Passed Checks: \(.summary.passed)",
-              "Failed Checks: \(.summary.failed)",
-              "Skipped Checks: \(.summary.skipped)"
-            '
+          if [ -s checkov-results/results.json ]; then
+            python - <<'PY'
+          import json
+          from pathlib import Path
+          data = json.loads(Path('checkov-results/results.json').read_text())
+          summary = data.get('summary', {}) if isinstance(data, dict) else {}
+          print('### Checkov Security Scan Results')
+          print(f"Passed: {summary.get('passed', 'unknown')}")
+          print(f"Failed: {summary.get('failed', 'unknown')}")
+          print(f"Skipped: {summary.get('skipped', 'unknown')}")
+          PY
+          else
+            echo 'Checkov did not produce a JSON report.'
           fi
 
       - name: Upload Checkov results
@@ -73,7 +73,18 @@ jobs:
         with:
           name: checkov-results
           path: checkov-results/
-          retention-days: 30
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Enforce Checkov result
+        if: always()
+        env:
+          CHECKOV_OUTCOME: ${{ steps.checkov.outcome }}
+        run: |
+          if [ "$CHECKOV_OUTCOME" != "success" ]; then
+            echo 'Checkov reported failed security checks. Review the uploaded report.'
+            exit 1
+          fi
 
       - name: Comment PR with results
         if: github.event_name == 'pull_request' && always()
@@ -81,38 +92,14 @@ jobs:
         with:
           script: |
             const fs = require('fs');
-            if (fs.existsSync('checkov-results/results_json.json')) {
-              const results = JSON.parse(fs.readFileSync('checkov-results/results_json.json', 'utf8'));
-              const summary = results.summary;
-              
-              const body = `## 🔒 Checkov Security Scan Results
-              
-              | Status | Count |
-              |--------|-------|
-              | ✅ Passed | ${summary.passed} |
-              | ❌ Failed | ${summary.failed} |
-              | ⏭️ Skipped | ${summary.skipped} |
-              
-              ${summary.failed > 0 ? '⚠️ **Action Required**: Please review and fix the failed security checks.' : '✅ **All security checks passed!**'}
-              
-              View detailed results in the workflow artifacts.`;
-              
-              github.rest.issues.createComment({
-                issue_number: context.issue.number,
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                body: body
-              });
-            }
-
-      - name: Check for critical failures
-        if: always()
-        run: |
-          if [ -f "checkov-results/results_json.json" ]; then
-            CRITICAL_FAILED=$(cat checkov-results/results_json.json | jq -r '.summary.failed')
-            if [ "$CRITICAL_FAILED" -gt 50 ]; then
-              echo "❌ Critical: More than 50 security checks failed!"
-              echo "Please review and fix security issues before merging."
-              exit 1
-            fi
-          fi
+            const file = 'checkov-results/results.json';
+            if (!fs.existsSync(file)) return;
+            const results = JSON.parse(fs.readFileSync(file, 'utf8'));
+            const summary = results.summary || {};
+            const body = `## Checkov Security Scan Results\n\n| Status | Count |\n|---|---:|\n| Passed | ${summary.passed ?? 'N/A'} |\n| Failed | ${summary.failed ?? 'N/A'} |\n| Skipped | ${summary.skipped ?? 'N/A'} |\n\nSee the workflow artifact for details.`;
+            await github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body
+            });

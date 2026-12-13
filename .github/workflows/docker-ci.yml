@@ -1,34 +1,33 @@
-name: Docker Build and Push
+name: Docker Build, Test, Push and Scan
 
 on:
   push:
-    branches:
-      - main
-      - develop
+    branches: [main, develop]
     paths:
       - 'flask-devsecops-three-apps/**'
       - '.github/workflows/docker-ci.yml'
   pull_request:
-    branches:
-      - main
+    branches: [main]
     paths:
       - 'flask-devsecops-three-apps/**'
+      - '.github/workflows/docker-ci.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
   packages: write
-  id-token: write
+  security-events: write
 
 env:
   REGISTRY: ghcr.io
   IMAGE_PREFIX: ${{ github.repository_owner }}/devsecops
 
 jobs:
-  build-and-test:
-    name: Build Docker Images
+  build-test-push-scan:
+    name: Build, test, push and scan ${{ matrix.service.name }}
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         service:
           - name: user-service
@@ -40,13 +39,61 @@ jobs:
           - name: order-service
             port: 5003
             path: flask-devsecops-three-apps/order-service
-    
+
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
+
+      - name: Extract image metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-${{ matrix.service.name }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=sha,prefix={{branch}}-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Verify Dockerfile exists
+        run: test -f "${{ matrix.service.path }}/Dockerfile"
+
+      - name: Build image for local testing
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.service.path }}
+          push: false
+          load: true
+          tags: local/${{ matrix.service.name }}:test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Test container startup
+        run: |
+          docker run -d --name test-${{ matrix.service.name }} \
+            -p ${{ matrix.service.port }}:${{ matrix.service.port }} \
+            local/${{ matrix.service.name }}:test
+
+      - name: Test health endpoint
+        run: |
+          for attempt in $(seq 1 12); do
+            if curl --fail --silent http://127.0.0.1:${{ matrix.service.port }}/health; then
+              echo 'Health endpoint passed.'
+              exit 0
+            fi
+            sleep 5
+          done
+          docker logs test-${{ matrix.service.name }}
+          exit 1
+
+      - name: Cleanup test container
+        if: always()
+        run: |
+          docker stop test-${{ matrix.service.name }} 2>/dev/null || true
+          docker rm test-${{ matrix.service.name }} 2>/dev/null || true
 
       - name: Log in to GitHub Container Registry
         if: github.event_name != 'pull_request'
@@ -56,89 +103,10 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-${{ matrix.service.name }}
-          tags: |
-            type=ref,event=branch
-            type=ref,event=pr
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=sha,prefix={{branch}}-
-            type=raw,value=latest,enable={{is_default_branch}}
-
-      - name: Check if Dockerfile exists
-        run: |
-          if [ ! -f "${{ matrix.service.path }}/Dockerfile" ]; then
-            echo "❌ Dockerfile not found at ${{ matrix.service.path }}/Dockerfile"
-            exit 1
-          fi
-          echo "✅ Dockerfile found"
-
-      - name: Build Docker image
-        uses: docker/build-push-action@v5
-        with:
-          context: ${{ matrix.service.path }}
-          push: false
-          load: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      - name: Test container startup
-        run: |
-          # Get the first tag from the metadata
-          IMAGE_TAG=$(echo "${{ steps.meta.outputs.tags }}" | head -n 1)
-          
-          # Start container
-          docker run -d --name test-${{ matrix.service.name }} \
-            -p ${{ matrix.service.port }}:${{ matrix.service.port }} \
-            $IMAGE_TAG
-          
-          # Wait for container to be healthy
-          sleep 10
-          
-          # Check if container is running
-          if ! docker ps | grep test-${{ matrix.service.name }}; then
-            echo "❌ Container failed to start"
-            docker logs test-${{ matrix.service.name }}
-            exit 1
-          fi
-          
-          echo "✅ Container started successfully"
-
-      - name: Test health endpoint
-        run: |
-          # Test health endpoint
-          MAX_RETRIES=12
-          RETRY_COUNT=0
-          
-          while [ $RETRY_COUNT -lt $MAX_RETRIES ]; do
-            if curl -f http://localhost:${{ matrix.service.port }}/health; then
-              echo "✅ Health check passed"
-              exit 0
-            fi
-            echo "⏳ Waiting for service... ($RETRY_COUNT/$MAX_RETRIES)"
-            RETRY_COUNT=$((RETRY_COUNT + 1))
-            sleep 5
-          done
-          
-          echo "❌ Health check failed after $MAX_RETRIES attempts"
-          docker logs test-${{ matrix.service.name }}
-          exit 1
-
-      - name: Cleanup test container
-        if: always()
-        run: |
-          docker stop test-${{ matrix.service.name }} || true
-          docker rm test-${{ matrix.service.name }} || true
-
-      - name: Push Docker image
+      - name: Build and push image
         if: github.event_name != 'pull_request'
-        uses: docker/build-push-action@v5
+        id: build
+        uses: docker/build-push-action@v6
         with:
           context: ${{ matrix.service.path }}
           push: true
@@ -147,30 +115,24 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Image digest
+      - name: Display pushed image digest
         if: github.event_name != 'pull_request'
-        run: echo "Image pushed with digest ${{ steps.build.outputs.digest }}"
+        run: 'echo "Pushed image digest: ${{ steps.build.outputs.digest }}"'
 
-  security-scan:
-    name: Security Scan with Trivy
-    runs-on: ubuntu-latest
-    needs: build-and-test
-    if: github.event_name != 'pull_request'
-    strategy:
-      matrix:
-        service: [user-service, product-service, order-service]
-    
-    steps:
-      - name: Run Trivy vulnerability scanner
-        uses: aquasecurity/trivy-action@master
+      - name: Scan pushed image with Trivy
+        if: github.event_name != 'pull_request'
+        uses: aquasecurity/trivy-action@0.28.0
         with:
-          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-${{ matrix.service }}:${{ github.ref_name }}
-          format: 'sarif'
-          output: 'trivy-results-${{ matrix.service }}.sarif'
+          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-${{ matrix.service.name }}@${{ steps.build.outputs.digest }}
+          format: sarif
+          output: trivy-results-${{ matrix.service.name }}.sarif
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+          exit-code: '1'
 
       - name: Upload Trivy results to GitHub Security
+        if: always() && github.event_name != 'pull_request'
         uses: github/codeql-action/upload-sarif@v3
-        if: always()
         with:
-          sarif_file: 'trivy-results-${{ matrix.service }}.sarif'
-          category: 'trivy-${{ matrix.service }}'
+          sarif_file: trivy-results-${{ matrix.service.name }}.sarif
+          category: trivy-${{ matrix.service.name }}

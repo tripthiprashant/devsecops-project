@@ -11,17 +11,25 @@ jobs:
   test:
     name: Test AWS OIDC Authentication
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v6
+      - name: Checkout code
+        uses: actions/checkout@v4
 
-      - name: Configure AWS Credentials
+      - name: Verify AWS_ROLE_ARN variable exists
+        env:
+          AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+        run: |
+          if [ -z "$AWS_ROLE_ARN" ]; then
+            echo 'Repository variable AWS_ROLE_ARN is missing or empty.'
+            exit 1
+          fi
+
+      - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v6.3.2
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ap-south-1
           allowed-account-ids: "122384809512"
 
-      - name: Verify AWS Identity
+      - name: Verify AWS identity
         run: aws sts get-caller-identity

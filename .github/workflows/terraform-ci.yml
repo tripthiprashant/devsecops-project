@@ -10,12 +10,7 @@ on:
         options:
           - plan
           - apply
-          - destroy
 
-      confirm_destroy:
-        description: Type DESTROY to confirm
-        required: false
-        type: string
 
 permissions:
   id-token: write
@@ -66,7 +61,7 @@ jobs:
       TF_VAR_enable_guardduty: "true"
       TF_VAR_enable_cloudtrail: "true"
 
-      TF_VAR_sns_email_endpoints: '["your-email@example.com"]'
+      TF_VAR_sns_email_endpoints: "[]"
 
       TF_VAR_cloudwatch_retention_days: "30"
       TF_VAR_enable_detailed_monitoring: "true"
@@ -77,8 +72,8 @@ jobs:
       TF_VAR_enable_s3_versioning: "true"
 
       TF_VAR_enable_github_oidc: "false"
-      TF_VAR_github_org: your-github-org
-      TF_VAR_github_repo: your-repo-name
+      TF_VAR_github_org: tripthiprashant
+      TF_VAR_github_repo: devsecops-project
 
       TF_VAR_app_port: "80"
       TF_VAR_health_check_path: "/"
@@ -112,28 +107,24 @@ jobs:
       - name: Terraform Validate
         run: terraform validate
 
-      - name: Confirm Destroy
-        if: inputs.action == 'destroy'
-        env:
-          CONFIRM_DESTROY: ${{ inputs.confirm_destroy }}
-        run: |
-          if [ "$CONFIRM_DESTROY" != "DESTROY" ]; then
-            echo "Destroy confirmation failed."
-            exit 1
-          fi
 
       - name: Terraform Plan
         if: inputs.action == 'plan' || inputs.action == 'apply'
         run: terraform plan -input=false -lock-timeout=5m -out=tfplan
 
-      - name: Terraform Destroy Plan
-        if: inputs.action == 'destroy'
-        run: terraform plan -destroy -input=false -lock-timeout=5m -out=tfplan
+
+      - name: Block plans that delete or replace existing resources
+        if: inputs.action == 'apply'
+        run: |
+          terraform show -json tfplan > tfplan.json
+          DELETIONS=$(jq '[.resource_changes[]? | select(.change.actions | index("delete"))] | length' tfplan.json)
+          if [ "$DELETIONS" -gt 0 ]; then
+            echo "Refusing to apply: the plan deletes or replaces $DELETIONS existing resource(s)."
+            jq -r '.resource_changes[]? | select(.change.actions | index("delete")) | "- \(.address): \(.change.actions | join(","))"' tfplan.json
+            exit 1
+          fi
+          echo "Safety check passed: the plan contains no resource deletions or replacements."
 
       - name: Terraform Apply
         if: inputs.action == 'apply'
-        run: terraform apply -input=false tfplan
-
-      - name: Terraform Destroy
-        if: inputs.action == 'destroy'
         run: terraform apply -input=false tfplan

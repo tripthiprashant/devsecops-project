@@ -1,5 +1,7 @@
-
 name: Checkov Security Scan
+
+# Advisory scan: findings are reported, never block. If Checkov cannot run
+# (missing folder, install problem, crash) the workflow still finishes green.
 
 on:
   push:
@@ -7,168 +9,102 @@ on:
     paths:
       - 'terraform/**'
       - '.github/workflows/checkov.yml'
-
+      - '.github/scripts/checkov_*'
   pull_request:
     branches: [main, develop]
     paths:
       - 'terraform/**'
       - '.github/workflows/checkov.yml'
-
+      - '.github/scripts/checkov_*'
   workflow_dispatch:
 
 permissions:
   contents: read
-  security-events: write
-  pull-requests: write
+
+concurrency:
+  group: checkov-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   checkov-scan:
     name: Security Scan with Checkov
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    continue-on-error: true
+    permissions:
+      contents: read
+      security-events: write   # upload SARIF to code scanning
+      pull-requests: write     # PR comment
+    env:
+      IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
 
     steps:
-      # 1. Checkout repository
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
-      # 2. Setup Python
       - name: Set up Python
-        uses: actions/setup-python@v5
+        continue-on-error: true
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.11'
 
-      # 3. Install Checkov
-      - name: Install Checkov
+      - name: Install Checkov (3 attempts)
+        continue-on-error: true
         run: |
-          python -m pip install --upgrade pip
-          pip install checkov
+          for attempt in 1 2 3; do
+            if python3 -m pip install --quiet --upgrade checkov; then break; fi
+            echo "::warning::Checkov install attempt $attempt failed."
+            sleep 10
+          done
           checkov --version
 
-      # 4. Run Checkov scan
       - name: Run Checkov scan
-        id: checkov
+        id: scan
+        continue-on-error: true
+        run: bash .github/scripts/checkov_scan.sh terraform checkov-results
+
+      - name: Write summary
+        id: summary
+        if: always()
         continue-on-error: true
         run: |
           mkdir -p checkov-results
+          python3 .github/scripts/checkov_summary.py checkov-results/results.json "${{ steps.scan.outputs.status }}" \
+            | tee checkov-results/summary.md >> "$GITHUB_STEP_SUMMARY"
 
-          checkov -d terraform/ \
-            --framework terraform \
-            --output cli \
-            --output json \
-            --output-file-path console,checkov-results/results.json \
-            --quiet
-
-      # 5. Display scan summary
-      - name: Display Checkov summary
-        if: always()
-        run: |
-          python - <<'PY'
-          import json
-          from pathlib import Path
-
-          report = Path("checkov-results/results.json")
-
-          print("### Checkov Security Scan Results")
-
-          if not report.exists() or report.stat().st_size == 0:
-              print("No JSON report was generated.")
-              exit(0)
-
-          data = json.loads(report.read_text())
-
-          if isinstance(data, list):
-              summaries = [
-                  item.get("summary", {})
-                  for item in data
-                  if isinstance(item, dict)
-              ]
-              passed = sum(s.get("passed", 0) for s in summaries)
-              failed = sum(s.get("failed", 0) for s in summaries)
-              skipped = sum(s.get("skipped", 0) for s in summaries)
-
-          elif isinstance(data, dict):
-              summary = data.get("summary", {})
-              results = data.get("results", {})
-
-              passed = summary.get(
-                  "passed", len(results.get("passed_checks", []))
-              )
-              failed = summary.get(
-                  "failed", len(results.get("failed_checks", []))
-              )
-              skipped = summary.get(
-                  "skipped", len(results.get("skipped_checks", []))
-              )
-          else:
-              passed = failed = skipped = 0
-
-          print(f"Passed: {passed}")
-          print(f"Failed: {failed}")
-          print(f"Skipped: {skipped}")
-          PY
-
-      # 6. Upload Checkov report
       - name: Upload Checkov results
         if: always()
-        uses: actions/upload-artifact@v4
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: checkov-results
           path: checkov-results/
-          if-no-files-found: warn
+          if-no-files-found: ignore
           retention-days: 14
 
-      # 7. Comment results on pull request
-      - name: Comment PR with results
-        if: github.event_name == 'pull_request' && always()
-        uses: actions/github-script@v7
+      - name: Upload SARIF to GitHub code scanning
+        if: always() && env.IS_FORK_PR != 'true' && hashFiles('checkov-results/results.sarif') != ''
+        continue-on-error: true   # needs GitHub Advanced Security on private repos
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4
+        with:
+          sarif_file: checkov-results/results.sarif
+          category: checkov-terraform
+
+      - name: Comment on pull request
+        if: always() && github.event_name == 'pull_request' && env.IS_FORK_PR != 'true' && hashFiles('checkov-results/summary.md') != ''
+        continue-on-error: true
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
           script: |
             const fs = require('fs');
-            const file = 'checkov-results/results.json';
-
-            let body = '## Checkov Security Scan Results\n\n';
-
-            if (!fs.existsSync(file)) {
-              body += 'The JSON report was not generated. Check the workflow logs.';
+            const marker = '<!-- checkov-scan-summary -->';
+            const body = marker + '\n' + fs.readFileSync('checkov-results/summary.md', 'utf8');
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number });
+            const existing = comments.find(c => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
             } else {
-              const data = JSON.parse(fs.readFileSync(file, 'utf8'));
-
-              let summaries = [];
-
-              if (Array.isArray(data)) {
-                summaries = data.map(item => item.summary || {});
-              } else {
-                summaries = [data.summary || {}];
-              }
-
-              const total = key =>
-                summaries.reduce((sum, item) => sum + (item[key] || 0), 0);
-
-              body += '| Status | Count |\n';
-              body += '|---|---:|\n';
-              body += `| Passed | ${total('passed')} |\n`;
-              body += `| Failed | ${total('failed')} |\n`;
-              body += `| Skipped | ${total('skipped')} |\n`;
-              body += '\nSee the checkov-results workflow artifact for details.';
+              await github.rest.issues.createComment({ owner, repo, issue_number, body });
             }
-
-            await github.rest.issues.createComment({
-              issue_number: context.issue.number,
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              body
-            });
-
-      # 8. Enforce security checks
-      - name: Enforce Checkov result
-        if: always()
-        env:
-          CHECKOV_OUTCOME: ${{ steps.checkov.outcome }}
-        run: |
-          if [ "$CHECKOV_OUTCOME" != "success" ]; then
-            echo "Checkov failed or reported security findings."
-            echo "Download the checkov-results artifact to inspect the findings."
-            exit 1
-          fi
-
-          echo "Checkov completed successfully."

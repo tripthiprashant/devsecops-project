@@ -4,32 +4,36 @@ on:
   workflow_dispatch:
 
 permissions:
-  id-token: write
   contents: read
+
+env:
+  AWS_REGION: ap-south-1
+  AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID || '122384809512' }}
 
 jobs:
   test:
     name: Test AWS OIDC Authentication
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      contents: read
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
       - name: Verify AWS_ROLE_ARN variable exists
         env:
           AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
         run: |
           if [ -z "$AWS_ROLE_ARN" ]; then
-            echo 'Repository variable AWS_ROLE_ARN is missing or empty.'
+            echo "::error title=Missing variable::Repository variable AWS_ROLE_ARN is missing or empty (Settings > Secrets and variables > Actions > Variables)."
             exit 1
           fi
 
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v6.3.2
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
-          aws-region: ap-south-1
-          allowed-account-ids: "122384809512"
+          aws-region: ${{ env.AWS_REGION }}
+          allowed-account-ids: ${{ env.AWS_ACCOUNT_ID }}
 
       - name: Verify AWS identity
         run: aws sts get-caller-identity

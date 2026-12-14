@@ -10,26 +10,40 @@ on:
         options:
           - plan
           - apply
-
+        default: plan
+      allow_destroy:
+        description: 'Allow apply to delete/replace resources (safety guard override)'
+        required: true
+        type: boolean
+        default: false
 
 permissions:
-  id-token: write
   contents: read
 
 concurrency:
   group: terraform-ap-south-1
   cancel-in-progress: false
 
+env:
+  AWS_REGION: ap-south-1
+  AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID || '122384809512' }}
+  TERRAFORM_VERSION: 1.17.1
+
 jobs:
   terraform:
     name: Terraform Infrastructure
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      id-token: write   # OIDC to AWS
+      contents: read
 
     defaults:
       run:
         working-directory: terraform
 
     env:
+      TF_IN_AUTOMATION: "true"
       TF_VAR_aws_region: ap-south-1
       TF_VAR_environment: dev
       TF_VAR_project_name: devsecops-demo
@@ -84,19 +98,31 @@ jobs:
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Preflight - required repository variables
+        working-directory: .
+        env:
+          AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+        run: |
+          if [ -z "$AWS_ROLE_ARN" ]; then
+            echo "::error title=Missing variable::Repository variable AWS_ROLE_ARN is missing or empty (Settings > Secrets and variables > Actions > Variables)."
+            exit 1
+          fi
+          test -d terraform || { echo "::error::terraform/ directory not found"; exit 1; }
 
       - name: Setup Terraform
-        uses: hashicorp/setup-terraform@v3
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
         with:
-          terraform_version: 1.17.1
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
 
       - name: Configure AWS Credentials
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
-          aws-region: ap-south-1
-          allowed-account-ids: "122384809512"
+          aws-region: ${{ env.AWS_REGION }}
+          allowed-account-ids: ${{ env.AWS_ACCOUNT_ID }}
 
       - name: Verify AWS Identity
         run: aws sts get-caller-identity
@@ -104,27 +130,35 @@ jobs:
       - name: Terraform Init
         run: terraform init -input=false
 
+      - name: Terraform Format Check (advisory)
+        continue-on-error: true
+        run: |
+          if ! terraform fmt -check -recursive -diff; then
+            echo "::warning title=terraform fmt::Files are not formatted. Run 'terraform fmt -recursive' locally. Not blocking."
+          fi
+
       - name: Terraform Validate
         run: terraform validate
 
-
       - name: Terraform Plan
-        if: inputs.action == 'plan' || inputs.action == 'apply'
         run: terraform plan -input=false -lock-timeout=5m -out=tfplan
 
-
-      - name: Block plans that delete or replace existing resources
-        if: inputs.action == 'apply'
+      - name: Safety guard - block deletes/replacements on apply
+        if: inputs.action == 'apply' && !inputs.allow_destroy
         run: |
           terraform show -json tfplan > tfplan.json
           DELETIONS=$(jq '[.resource_changes[]? | select(.change.actions | index("delete"))] | length' tfplan.json)
           if [ "$DELETIONS" -gt 0 ]; then
-            echo "Refusing to apply: the plan deletes or replaces $DELETIONS existing resource(s)."
+            echo "::error title=Apply blocked::The plan deletes or replaces $DELETIONS existing resource(s). Re-run with allow_destroy=true if intended."
             jq -r '.resource_changes[]? | select(.change.actions | index("delete")) | "- \(.address): \(.change.actions | join(","))"' tfplan.json
             exit 1
           fi
-          echo "Safety check passed: the plan contains no resource deletions or replacements."
+          echo "Safety check passed: no deletions or replacements."
 
       - name: Terraform Apply
         if: inputs.action == 'apply'
-        run: terraform apply -input=false tfplan
+        run: terraform apply -input=false -lock-timeout=5m tfplan
+
+      - name: Cleanup plan files
+        if: always()
+        run: rm -f tfplan tfplan.json

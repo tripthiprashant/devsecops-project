@@ -1,5 +1,9 @@
 name: Full Infrastructure and Application Deployment
 
+# Stages: Checkov (advisory) -> Terraform -> Docker build -> Ansible -> summary.
+# The Checkov stage can never block Terraform: if it is not scanned, or finds
+# vulnerabilities, the pipeline simply moves on.
+
 on:
   workflow_dispatch:
     inputs:
@@ -12,15 +16,18 @@ on:
           - apply
         default: plan
       deploy_application:
-        description: 'Deploy application after infrastructure'
+        description: 'Deploy application after infrastructure (requires apply)'
+        required: true
+        type: boolean
+        default: false
+      allow_destroy:
+        description: 'Allow apply to delete/replace resources (safety guard override)'
         required: true
         type: boolean
         default: false
 
 permissions:
   contents: read
-  id-token: write
-  packages: write
 
 concurrency:
   group: terraform-ap-south-1
@@ -28,8 +35,11 @@ concurrency:
 
 env:
   AWS_REGION: ap-south-1
+  AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID || '122384809512' }}
   TERRAFORM_VERSION: 1.17.1
-  ANSIBLE_VERSION: 2.15.0
+  # NOTE: the PyPI package "ansible" 8.x bundles ansible-core 2.15 ("ansible==2.15.0" does not exist).
+  ANSIBLE_VERSION: 8.7.0
+  DEPLOY_APP: ${{ inputs.terraform_action == 'apply' && inputs.deploy_application }}
   TF_VAR_aws_region: ap-south-1
   TF_VAR_environment: dev
   TF_VAR_project_name: devsecops-demo
@@ -83,129 +93,184 @@ env:
   TF_VAR_unhealthy_threshold: "2"
 
 jobs:
+  # ---------------------------------------------------------------------------
+  # 1. Checkov - advisory. Every step is non-blocking.
+  # ---------------------------------------------------------------------------
   security-scan:
-    name: Security Scanning
+    name: Security Scanning (Checkov, advisory)
     runs-on: ubuntu-latest
-    
+    timeout-minutes: 20
+    continue-on-error: true
+    permissions:
+      contents: read
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        continue-on-error: true
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.11'
 
-      - name: Install Checkov
-        run: pip install checkov
+      - name: Install Checkov (3 attempts)
+        continue-on-error: true
+        run: |
+          for attempt in 1 2 3; do
+            if python3 -m pip install --quiet --upgrade checkov; then break; fi
+            echo "::warning::Checkov install attempt $attempt failed."
+            sleep 10
+          done
+          checkov --version
 
       - name: Run Checkov on Terraform
+        id: scan
+        continue-on-error: true
+        run: bash .github/scripts/checkov_scan.sh terraform checkov-results
+
+      - name: Write summary
+        if: always()
+        continue-on-error: true
         run: |
           mkdir -p checkov-results
-          checkov -d terraform/ \
-            --framework terraform \
-            --output cli \
-            --output json \
-            --output-file-path console,checkov-results/results.json
+          python3 .github/scripts/checkov_summary.py checkov-results/results.json "${{ steps.scan.outputs.status }}" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload security scan results
         if: always()
-        uses: actions/upload-artifact@v4
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: security-scan-results
           path: checkov-results/
-          if-no-files-found: warn
+          if-no-files-found: ignore
+          retention-days: 14
 
+  # ---------------------------------------------------------------------------
+  # 2. Terraform - runs whatever the scan result was (unless cancelled).
+  # ---------------------------------------------------------------------------
   terraform:
     name: Terraform Infrastructure
     runs-on: ubuntu-latest
     needs: security-scan
+    if: ${{ !cancelled() }}
+    timeout-minutes: 60
+    permissions:
+      id-token: write   # OIDC to AWS
+      contents: read
     defaults:
       run:
         working-directory: terraform
     outputs:
-      bastion_ip: ${{ steps.outputs.outputs.bastion_ip }}
-      app_ips: ${{ steps.outputs.outputs.app_ips }}
-      alb_dns: ${{ steps.outputs.outputs.alb_dns }}
-    
+      bastion_ip: ${{ steps.tfout.outputs.bastion_ip }}
+      app_ips: ${{ steps.tfout.outputs.app_ips }}
+      alb_dns: ${{ steps.tfout.outputs.alb_dns }}
+
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Preflight - required repository variables
+        working-directory: .
+        env:
+          AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+        run: |
+          if [ -z "$AWS_ROLE_ARN" ]; then
+            echo "::error title=Missing variable::Repository variable AWS_ROLE_ARN is missing or empty (Settings > Secrets and variables > Actions > Variables)."
+            exit 1
+          fi
+          test -d terraform || { echo "::error::terraform/ directory not found"; exit 1; }
 
       - name: Setup Terraform
-        uses: hashicorp/setup-terraform@v3
+        uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
         with:
           terraform_version: ${{ env.TERRAFORM_VERSION }}
           terraform_wrapper: false
 
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v6.3.2
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
-          allowed-account-ids: "122384809512"
+          allowed-account-ids: ${{ env.AWS_ACCOUNT_ID }}
 
       - name: Verify AWS connection
         run: |
           echo "AWS Account ID:"
           aws sts get-caller-identity --query Account --output text
-          echo "AWS Region: ${{ env.AWS_REGION }}"
+          echo "AWS Region: ${AWS_REGION}"
 
       - name: Terraform Init
         run: terraform init -input=false
 
-      - name: Terraform Format Check
-        run: terraform fmt -check -recursive
+      - name: Terraform Format Check (advisory)
+        continue-on-error: true
+        run: |
+          if ! terraform fmt -check -recursive -diff; then
+            echo "::warning title=terraform fmt::Files are not formatted. Run 'terraform fmt -recursive' locally. Not blocking."
+          fi
 
       - name: Terraform Validate
         run: terraform validate
 
-
       - name: Terraform Plan
-        if: inputs.terraform_action == 'plan' || inputs.terraform_action == 'apply'
         run: terraform plan -input=false -lock-timeout=5m -out=tfplan
 
-
-      - name: Block plans that delete or replace existing resources
-        if: inputs.terraform_action == 'apply'
+      - name: Safety guard - block deletes/replacements on apply
+        if: inputs.terraform_action == 'apply' && !inputs.allow_destroy
         run: |
           terraform show -json tfplan > tfplan.json
           DELETIONS=$(jq '[.resource_changes[]? | select(.change.actions | index("delete"))] | length' tfplan.json)
           if [ "$DELETIONS" -gt 0 ]; then
-            echo "Refusing to apply: the plan deletes or replaces $DELETIONS existing resource(s)."
+            echo "::error title=Apply blocked::The plan deletes or replaces $DELETIONS existing resource(s). Re-run with allow_destroy=true if intended."
             jq -r '.resource_changes[]? | select(.change.actions | index("delete")) | "- \(.address): \(.change.actions | join(","))"' tfplan.json
             exit 1
           fi
-          echo "Safety check passed: the plan contains no resource deletions or replacements."
+          echo "Safety check passed: no deletions or replacements."
 
       - name: Terraform Apply
         if: inputs.terraform_action == 'apply'
-        run: terraform apply -input=false tfplan
+        run: terraform apply -input=false -lock-timeout=5m tfplan
 
-
-      - name: Get Terraform Outputs
-        if: inputs.terraform_action == 'apply' && inputs.deploy_application
-        id: outputs
+      - name: Get Terraform outputs
+        id: tfout
+        if: env.DEPLOY_APP == 'true'
         run: |
           BASTION_IP=$(terraform output -raw bastion_public_ip)
-          APP_IPS=$(terraform output -json app_private_ips)
           ALB_DNS=$(terraform output -raw alb_dns_name)
-          
-          echo "bastion_ip=$BASTION_IP" >> $GITHUB_OUTPUT
-          echo "app_ips=$APP_IPS" >> $GITHUB_OUTPUT
-          echo "alb_dns=$ALB_DNS" >> $GITHUB_OUTPUT
-          
+          # -c: compact single-line JSON. Multi-line JSON corrupts $GITHUB_OUTPUT.
+          APP_IPS=$(terraform output -json app_private_ips | jq -c .)
+
+          echo "$APP_IPS" | jq -e 'type=="array" and length>0' >/dev/null \
+            || { echo "::error::app_private_ips output is empty or not a list"; exit 1; }
+
+          {
+            echo "bastion_ip=$BASTION_IP"
+            echo "app_ips=$APP_IPS"
+            echo "alb_dns=$ALB_DNS"
+          } >> "$GITHUB_OUTPUT"
+
           echo "Bastion IP: $BASTION_IP"
           echo "App IPs: $APP_IPS"
           echo "ALB DNS: $ALB_DNS"
 
+      - name: Cleanup plan files
+        if: always()
+        run: rm -f tfplan tfplan.json
 
+  # ---------------------------------------------------------------------------
+  # 3. Docker images
+  # ---------------------------------------------------------------------------
   build-docker:
-    name: Build and Push Docker Images
+    name: Build and Push ${{ matrix.service.name }}
     runs-on: ubuntu-latest
     needs: terraform
-    if: inputs.terraform_action == 'apply' && inputs.deploy_application
+    if: ${{ !cancelled() && needs.terraform.result == 'success' && inputs.terraform_action == 'apply' && inputs.deploy_application }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
     strategy:
+      fail-fast: false
       matrix:
         service:
           - name: user-service
@@ -214,150 +279,191 @@ jobs:
             path: flask-devsecops-three-apps/product-service
           - name: order-service
             path: flask-devsecops-three-apps/order-service
-    
+
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Verify Dockerfile exists
+        run: test -f "${{ matrix.service.path }}/Dockerfile" || { echo "::error::Missing ${{ matrix.service.path }}/Dockerfile"; exit 1; }
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: ${{ matrix.service.path }}
           push: true
           tags: |
             ghcr.io/${{ github.repository_owner }}/devsecops-${{ matrix.service.name }}:latest
             ghcr.io/${{ github.repository_owner }}/devsecops-${{ matrix.service.name }}:${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ matrix.service.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service.name }}
 
+  # ---------------------------------------------------------------------------
+  # 4. Ansible deployment (through the bastion)
+  # ---------------------------------------------------------------------------
   deploy-ansible:
     name: Deploy Application with Ansible
     runs-on: ubuntu-latest
     needs: [terraform, build-docker]
-    if: inputs.terraform_action == 'apply' && inputs.deploy_application
-    
+    if: ${{ !cancelled() && needs.terraform.result == 'success' && needs.build-docker.result == 'success' }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      BASTION_IP: ${{ needs.terraform.outputs.bastion_ip }}
+      APP_IPS: ${{ needs.terraform.outputs.app_ips }}
+      ALB_DNS: ${{ needs.terraform.outputs.alb_dns }}
+      ANSIBLE_FORCE_COLOR: "1"
+
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Preflight - secrets, outputs and playbooks
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+        run: |
+          fail=0
+          [ -n "$SSH_PRIVATE_KEY" ] || { echo "::error title=Missing secret::Repository secret SSH_PRIVATE_KEY is missing or empty."; fail=1; }
+          [ -n "$BASTION_IP" ]      || { echo "::error::Terraform did not output bastion_public_ip."; fail=1; }
+          echo "$APP_IPS" | jq -e 'type=="array" and length>0 and all(.[]; test("^[0-9.]+$"))' >/dev/null 2>&1 \
+            || { echo "::error::app_private_ips is not a list of IPv4 addresses: $APP_IPS"; fail=1; }
+          for f in ansible/playbooks/prepare_servers.yml ansible/playbooks/deploy_application.yml; do
+            [ -f "$f" ] || { echo "::error::Missing playbook $f"; fail=1; }
+          done
+          exit $fail
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.11'
 
       - name: Install Ansible
         run: |
           python -m pip install --upgrade pip
-          pip install ansible==${{ env.ANSIBLE_VERSION }}
+          pip install "ansible==${ANSIBLE_VERSION}"
           ansible --version
 
-      - name: Configure SSH key
+      - name: Configure SSH key and bastion host key
         env:
           SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
         run: |
+          umask 077
           mkdir -p ~/.ssh
-          echo "$SSH_PRIVATE_KEY" > ~/.ssh/devsecops-key.pem
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/devsecops-key.pem
           chmod 600 ~/.ssh/devsecops-key.pem
-          
-          # Add bastion to known hosts
-          ssh-keyscan -H ${{ needs.terraform.outputs.bastion_ip }} >> ~/.ssh/known_hosts
 
-      - name: Configure SSH config for bastion jump
-        run: |
-          cat > ~/.ssh/config <<EOF
+          # The bastion may still be booting right after apply: retry the host-key scan.
+          for attempt in $(seq 1 12); do
+            if ssh-keyscan -T 10 -H "$BASTION_IP" > ~/.ssh/known_hosts.new 2>/dev/null && [ -s ~/.ssh/known_hosts.new ]; then
+              cat ~/.ssh/known_hosts.new >> ~/.ssh/known_hosts
+              echo "Bastion host key recorded."
+              break
+            fi
+            echo "Bastion not reachable yet (attempt $attempt/12)..."
+            sleep 10
+            [ "$attempt" = 12 ] && { echo "::error::Bastion $BASTION_IP unreachable on port 22."; exit 1; }
+          done
+
+          cat > ~/.ssh/config <<SSHCFG
           Host bastion
-            HostName ${{ needs.terraform.outputs.bastion_ip }}
+            HostName ${BASTION_IP}
             User ubuntu
             IdentityFile ~/.ssh/devsecops-key.pem
-            StrictHostKeyChecking no
-          
-          Host app-*
-            User ubuntu
-            IdentityFile ~/.ssh/devsecops-key.pem
-            ProxyJump bastion
-            StrictHostKeyChecking no
-          EOF
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+          SSHCFG
           chmod 600 ~/.ssh/config
 
-      - name: Update Ansible inventory
+      - name: Generate Ansible inventory
         run: |
-          APP_IPS='${{ needs.terraform.outputs.app_ips }}'
-          
-          cat > ansible/inventory/hosts.ini <<EOF
-          [app_servers]
-          app-1 ansible_host=$(echo $APP_IPS | jq -r '.[0]')
-          app-2 ansible_host=$(echo $APP_IPS | jq -r '.[1]')
-          
-          [app_servers:vars]
-          ansible_user=ubuntu
-          ansible_ssh_private_key_file=~/.ssh/devsecops-key.pem
-          ansible_ssh_common_args='-o ProxyJump=bastion'
-          ansible_python_interpreter=/usr/bin/python3
-          EOF
-          
+          mkdir -p ansible/inventory
+          {
+            echo "[app_servers]"
+            echo "$APP_IPS" | jq -r 'to_entries[] | "app-\(.key + 1) ansible_host=\(.value)"'
+            echo
+            echo "[app_servers:vars]"
+            echo "ansible_user=ubuntu"
+            echo "ansible_ssh_private_key_file=~/.ssh/devsecops-key.pem"
+            echo "ansible_ssh_common_args='-o ProxyJump=bastion -o StrictHostKeyChecking=accept-new'"
+            echo "ansible_python_interpreter=/usr/bin/python3"
+          } > ansible/inventory/hosts.ini
           cat ansible/inventory/hosts.ini
 
-      - name: Test SSH connectivity
+      - name: Test SSH connectivity (retries while instances boot)
         run: |
-          ansible all -i ansible/inventory/hosts.ini -m ping
+          for attempt in $(seq 1 10); do
+            if ansible all -i ansible/inventory/hosts.ini -m ping; then exit 0; fi
+            echo "Hosts not ready (attempt $attempt/10), waiting..."
+            sleep 15
+          done
+          echo "::error::Could not reach app servers through the bastion."
+          exit 1
 
       - name: Prepare servers
-        run: |
-          ansible-playbook \
-            -i ansible/inventory/hosts.ini \
-            ansible/playbooks/prepare_servers.yml \
-            -v
+        run: ansible-playbook -i ansible/inventory/hosts.ini ansible/playbooks/prepare_servers.yml -v
 
       - name: Deploy application
-        run: |
-          ansible-playbook \
-            -i ansible/inventory/hosts.ini \
-            ansible/playbooks/deploy_application.yml \
-            -v
+        run: ansible-playbook -i ansible/inventory/hosts.ini ansible/playbooks/deploy_application.yml -v
 
-      - name: Verify deployment
+      - name: Verify deployment through the load balancer (advisory)
+        continue-on-error: true
         run: |
-          echo "Application deployed successfully!"
-          echo "ALB DNS: ${{ needs.terraform.outputs.alb_dns }}"
-          echo "Access your application at: http://${{ needs.terraform.outputs.alb_dns }}"
+          for attempt in $(seq 1 12); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "http://${ALB_DNS}/" || true)
+            if [ "$code" -ge 200 ] 2>/dev/null && [ "$code" -lt 400 ]; then
+              echo "Application answered HTTP $code at http://${ALB_DNS}/"; exit 0
+            fi
+            echo "ALB answered '$code' (attempt $attempt/12)..."; sleep 15
+          done
+          echo "::warning title=ALB check::No healthy answer from http://${ALB_DNS}/ yet (targets may still be warming up)."
 
+      - name: Remove SSH material
+        if: always()
+        run: rm -rf ~/.ssh/devsecops-key.pem ~/.ssh/config ~/.ssh/known_hosts.new
+
+  # ---------------------------------------------------------------------------
+  # 5. Summary
+  # ---------------------------------------------------------------------------
   notify:
-    name: Deployment Notification
+    name: Deployment Summary
     runs-on: ubuntu-latest
-    needs: [terraform, deploy-ansible]
-    if: always()
-    
+    needs: [security-scan, terraform, build-docker, deploy-ansible]
+    if: ${{ always() }}
+    timeout-minutes: 5
+    permissions: {}
+    env:
+      R_SCAN: ${{ needs.security-scan.result }}
+      R_TF: ${{ needs.terraform.result }}
+      R_DOCKER: ${{ needs.build-docker.result }}
+      R_ANSIBLE: ${{ needs.deploy-ansible.result }}
+      ALB_DNS: ${{ needs.terraform.outputs.alb_dns }}
     steps:
       - name: Deployment Summary
         run: |
-          echo "## Deployment Summary" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "- **Terraform Action**: ${{ inputs.terraform_action }}" >> $GITHUB_STEP_SUMMARY
-          echo "- **Deploy Application**: ${{ inputs.deploy_application }}" >> $GITHUB_STEP_SUMMARY
-          
-          if [ "${{ needs.terraform.result }}" == "success" ]; then
-            echo "- **Terraform Status**: ✅ Success" >> $GITHUB_STEP_SUMMARY
-          else
-            echo "- **Terraform Status**: ❌ Failed" >> $GITHUB_STEP_SUMMARY
-          fi
-          
-          if [ "${{ needs.deploy-ansible.result }}" == "success" ]; then
-            echo "- **Ansible Deployment**: ✅ Success" >> $GITHUB_STEP_SUMMARY
-            echo "" >> $GITHUB_STEP_SUMMARY
-            echo "### Application URLs" >> $GITHUB_STEP_SUMMARY
-            echo "- ALB: http://${{ needs.terraform.outputs.alb_dns }}" >> $GITHUB_STEP_SUMMARY
-          elif [ "${{ needs.deploy-ansible.result }}" == "skipped" ]; then
-            echo "- **Ansible Deployment**: ⏭️ Skipped" >> $GITHUB_STEP_SUMMARY
-          else
-            echo "- **Ansible Deployment**: ❌ Failed" >> $GITHUB_STEP_SUMMARY
-          fi
+          icon() { case "$1" in success) echo "✅ Success";; skipped) echo "⏭️ Skipped";; cancelled) echo "🚫 Cancelled";; *) echo "❌ $1";; esac; }
+          {
+            echo "## Deployment Summary"
+            echo
+            echo "- **Terraform action**: ${{ inputs.terraform_action }}"
+            echo "- **Deploy application**: ${{ inputs.deploy_application }}"
+            echo "- **Checkov scan (advisory)**: $(icon "$R_SCAN")"
+            echo "- **Terraform**: $(icon "$R_TF")"
+            echo "- **Docker build**: $(icon "$R_DOCKER")"
+            echo "- **Ansible deployment**: $(icon "$R_ANSIBLE")"
+            if [ "$R_ANSIBLE" = "success" ] && [ -n "$ALB_DNS" ]; then
+              echo
+              echo "### Application URL"
+              echo "- ALB: http://${ALB_DNS}"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

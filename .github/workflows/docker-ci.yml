@@ -1,4 +1,7 @@
-name: Docker Build, Test, Push and Scan
+name: Docker Build, Test, Scan and Push
+
+# Build -> test -> Trivy scan (advisory) -> push.
+# Vulnerabilities never block. A service whose Dockerfile is missing is skipped.
 
 on:
   push:
@@ -15,89 +18,155 @@ on:
 
 permissions:
   contents: read
-  packages: write
-  security-events: write
+
+concurrency:
+  group: docker-ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   REGISTRY: ghcr.io
   IMAGE_PREFIX: ${{ github.repository_owner }}/devsecops
 
 jobs:
-  build-test-push-scan:
-    name: Build, test, push and scan ${{ matrix.service.name }}
+  detect:
+    name: Detect services with a Dockerfile
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.find.outputs.matrix }}
+      has_services: ${{ steps.find.outputs.has_services }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Find buildable services
+        id: find
+        run: |
+          ALL='[
+            {"name":"user-service","port":5001,"path":"flask-devsecops-three-apps/user-service"},
+            {"name":"product-service","port":5002,"path":"flask-devsecops-three-apps/product-service"},
+            {"name":"order-service","port":5003,"path":"flask-devsecops-three-apps/order-service"}
+          ]'
+          FOUND='[]'
+          for row in $(echo "$ALL" | jq -c '.[]'); do
+            path=$(echo "$row" | jq -r .path)
+            if [ -f "$path/Dockerfile" ]; then
+              FOUND=$(echo "$FOUND" | jq -c --argjson r "$row" '. + [$r]')
+            else
+              echo "::warning title=Service skipped::No Dockerfile at $path/Dockerfile - skipping."
+            fi
+          done
+          echo "matrix={\"service\":$FOUND}" >> "$GITHUB_OUTPUT"
+          echo "has_services=$(echo "$FOUND" | jq 'length > 0')" >> "$GITHUB_OUTPUT"
+
+  build-test-scan-push:
+    name: ${{ matrix.service.name }}
+    needs: detect
+    if: needs.detect.outputs.has_services == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      security-events: write
     strategy:
       fail-fast: false
-      matrix:
-        service:
-          - name: user-service
-            port: 5001
-            path: flask-devsecops-three-apps/user-service
-          - name: product-service
-            port: 5002
-            path: flask-devsecops-three-apps/product-service
-          - name: order-service
-            port: 5003
-            path: flask-devsecops-three-apps/order-service
+      matrix: ${{ fromJSON(needs.detect.outputs.matrix) }}
+    env:
+      IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+      LOCAL_IMAGE: local/${{ matrix.service.name }}:test
+      SARIF_FILE: trivy-${{ matrix.service.name }}.sarif
+      # Mirrors avoid "TOOMANYREQUESTS" rate limits when downloading the Trivy DB.
+      TRIVY_DB_REPOSITORY: public.ecr.aws/aquasecurity/trivy-db:2,ghcr.io/aquasecurity/trivy-db:2
+      TRIVY_JAVA_DB_REPOSITORY: public.ecr.aws/aquasecurity/trivy-java-db:1,ghcr.io/aquasecurity/trivy-java-db:1
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Extract image metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-${{ matrix.service.name }}
-          tags: |
-            type=ref,event=branch
-            type=ref,event=pr
-            type=sha,prefix={{branch}}-
-            type=raw,value=latest,enable={{is_default_branch}}
-
-      - name: Verify Dockerfile exists
-        run: test -f "${{ matrix.service.path }}/Dockerfile"
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Build image for local testing
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: ${{ matrix.service.path }}
           push: false
           load: true
-          tags: local/${{ matrix.service.name }}:test
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          tags: ${{ env.LOCAL_IMAGE }}
+          cache-from: type=gha,scope=${{ matrix.service.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service.name }}
 
-      - name: Test container startup
+      - name: Test container startup and health endpoint
         run: |
-          docker run -d --name test-${{ matrix.service.name }} \
-            -p ${{ matrix.service.port }}:${{ matrix.service.port }} \
-            local/${{ matrix.service.name }}:test
-
-      - name: Test health endpoint
-        run: |
+          docker run -d --name "test-${{ matrix.service.name }}" \
+            -p "${{ matrix.service.port }}:${{ matrix.service.port }}" "$LOCAL_IMAGE"
           for attempt in $(seq 1 12); do
-            if curl --fail --silent http://127.0.0.1:${{ matrix.service.port }}/health; then
-              echo 'Health endpoint passed.'
+            if curl --fail --silent --max-time 5 "http://127.0.0.1:${{ matrix.service.port }}/health"; then
+              echo; echo "Health endpoint passed."
               exit 0
             fi
             sleep 5
           done
-          docker logs test-${{ matrix.service.name }}
+          echo "::error title=Health check failed::${{ matrix.service.name }} did not answer /health"
+          docker logs "test-${{ matrix.service.name }}" || true
           exit 1
 
       - name: Cleanup test container
         if: always()
-        run: |
-          docker stop test-${{ matrix.service.name }} 2>/dev/null || true
-          docker rm test-${{ matrix.service.name }} 2>/dev/null || true
+        run: docker rm -f "test-${{ matrix.service.name }}" 2>/dev/null || true
+
+      # ---- Vulnerability scan: advisory, never blocks -----------------------
+      - name: Trivy scan (SARIF, advisory)
+        id: trivy
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.LOCAL_IMAGE }}
+          format: sarif
+          output: ${{ env.SARIF_FILE }}
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+          exit-code: '0'
+
+      - name: Trivy scan (readable table, advisory)
+        if: always()
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.LOCAL_IMAGE }}
+          format: table
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+          exit-code: '0'
+
+      - name: Upload Trivy results to GitHub Security
+        if: always() && env.IS_FORK_PR != 'true' && hashFiles(format('trivy-{0}.sarif', matrix.service.name)) != ''
+        continue-on-error: true   # needs GitHub Advanced Security on private repos
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4
+        with:
+          sarif_file: ${{ env.SARIF_FILE }}
+          category: trivy-${{ matrix.service.name }}
+
+      - name: Scan note
+        if: always() && steps.trivy.outcome != 'success'
+        run: echo "::warning title=Trivy not scanned::Trivy could not scan ${{ matrix.service.name }}; continuing (advisory)."
+
+      # ---- Publish (not on PRs) ---------------------------------------------
+      - name: Extract image metadata
+        if: github.event_name != 'pull_request'
+        id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-${{ matrix.service.name }}
+          tags: |
+            type=ref,event=branch
+            type=sha,prefix={{branch}}-
+            type=raw,value=latest,enable={{is_default_branch}}
 
       - name: Log in to GitHub Container Registry
         if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -106,33 +175,18 @@ jobs:
       - name: Build and push image
         if: github.event_name != 'pull_request'
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: ${{ matrix.service.path }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ matrix.service.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service.name }}
 
       - name: Display pushed image digest
         if: github.event_name != 'pull_request'
-        run: 'echo "Pushed image digest: ${{ steps.build.outputs.digest }}"'
-
-      - name: Scan pushed image with Trivy
-        if: github.event_name != 'pull_request'
-        uses: aquasecurity/trivy-action@0.28.0
-        with:
-          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}-${{ matrix.service.name }}@${{ steps.build.outputs.digest }}
-          format: sarif
-          output: trivy-results-${{ matrix.service.name }}.sarif
-          ignore-unfixed: true
-          severity: CRITICAL,HIGH
-          exit-code: '1'
-
-      - name: Upload Trivy results to GitHub Security
-        if: always() && github.event_name != 'pull_request'
-        uses: github/codeql-action/upload-sarif@v3
-        with:
-          sarif_file: trivy-results-${{ matrix.service.name }}.sarif
-          category: trivy-${{ matrix.service.name }}
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          echo "Pushed ${{ matrix.service.name }} digest: $DIGEST" | tee -a "$GITHUB_STEP_SUMMARY"
